@@ -20,7 +20,7 @@
 static const char *default_layouts = "us";
 
 static struct kbdd_context ctx = {
-    .env_layouts = NULL,        // layout names as passed by environment (or "US" if no env set)
+    .env_layouts = NULL,        // owned comma-separated layout list sent to kbdlayout
     .layout_short_names = NULL, // short names of configured layouts
     .num_layouts = 0,           // number of layouts
     .prev_layout = -1,          // previous layout index
@@ -31,8 +31,75 @@ static struct kbdd_context ctx = {
 };
 static struct kbdd_context *context = &ctx;
 
-// static char *env_layouts = NULL;
 static char *layouts_wrk = NULL;
+
+// Combine XKB_DEFAULT_LAYOUT with XKB_DEFAULT_VARIANT into xkb's layout(variant)
+// form (e.g. "us,us" + ",dvorak" -> "us,us(dvorak)"). Empty variant fields are
+// preserved; strtok cannot be used because it collapses consecutive commas.
+static char *merge_layouts_and_variants(const char *layouts, const char *variants) {
+    if (!variants || !*variants) {
+        return strdup(layouts);
+    }
+
+    size_t n_layouts = 1;
+    for (const char *p = layouts; *p; p++) {
+        if (*p == ',') {
+            n_layouts++;
+        }
+    }
+
+    // layouts + '(' + variant + ')' per layout, plus NUL
+    size_t out_cap = strlen(layouts) + strlen(variants) + (n_layouts * 2) + 1;
+    char *out = malloc(out_cap);
+    if (out == NULL) {
+        return NULL;
+    }
+
+    const char *l = layouts;
+    const char *v = variants;
+    size_t out_len = 0;
+
+    while (*l) {
+        const char *l_end = strchr(l, ',');
+        size_t l_len = l_end ? (size_t)(l_end - l) : strlen(l);
+
+        const char *v_end = v ? strchr(v, ',') : NULL;
+        size_t v_len = 0;
+        if (v) {
+            v_len = v_end ? (size_t)(v_end - v) : strlen(v);
+        }
+
+        if (out_len > 0) {
+            out[out_len++] = ',';
+        }
+
+        memcpy(out + out_len, l, l_len);
+        out_len += l_len;
+
+        // Attach variant only when present and layout is not already layout(variant)
+        if (v_len > 0 && memchr(l, '(', l_len) == NULL) {
+            out[out_len++] = '(';
+            memcpy(out + out_len, v, v_len);
+            out_len += v_len;
+            out[out_len++] = ')';
+        }
+
+        out[out_len] = '\0';
+
+        if (!l_end) {
+            break;
+        }
+        l = l_end + 1;
+        if (v) {
+            v = v_end ? v_end + 1 : v + v_len;
+            if (!*v && !v_end) {
+                v = NULL;
+            }
+        }
+    }
+
+    return out;
+}
 
 static void initialize_timer(void);
 
@@ -104,6 +171,8 @@ static void initialize_timer(void) {
 void kbdd_handle_set_keymap(void) {
 
     char *layouts = NULL;
+    char *variants = NULL;
+    char *merged = NULL;
     int layouts_counter = 0;
 
     // remove ourselves from LD_PRELOAD
@@ -146,6 +215,7 @@ void kbdd_handle_set_keymap(void) {
 
     kbdd_log("re-checking environment\n");
     layouts = getenv("XKB_DEFAULT_LAYOUT");
+    variants = getenv("XKB_DEFAULT_VARIANT");
     context->expect_envchange = false;
 
     // make sure we have a layout and that is not empty
@@ -154,20 +224,49 @@ void kbdd_handle_set_keymap(void) {
         layouts = (char *) default_layouts;
     }
 
-    // nothing to do if unchanged (note: env_layouts initializes as NULL)
-    if (layouts == context->env_layouts) {
+    // Fold variants into layout(variant) form so two groups that share a layout
+    // code (e.g. us + us/dvorak) get distinct names for the panel menu.
+    merged = merge_layouts_and_variants(layouts, variants);
+    if (merged == NULL) {
+        perror("malloc failed");
+        exit(1);
+    }
+
+    kbdd_log("kbdd_handle_set_keymap layouts=%s variants=%s merged=%s\n",
+             layouts, variants ? variants : "(none)", merged);
+
+    // Capitalize for display / DBus matching with kbdlayout (which uppercases
+    // menu entries). Variant text inside parentheses is uppercased too so the
+    // short names match what kbdlayout sends back on switch; kbdlayout
+    // lowercases again before asking libxkbcommon for the long name.
+    for (char *p = merged; *p; p++) {
+        if (*p != ',') {
+            *p = toupper((unsigned char)*p);
+        }
+    }
+
+    // nothing to do if unchanged
+    if (context->env_layouts != NULL && strcmp(context->env_layouts, merged) == 0) {
+        free(merged);
         return;
     }
 
-    kbdd_log("kbdd_handle_set_keymap using new layouts setting %s\n", layouts);
+    kbdd_log("kbdd_handle_set_keymap using new layouts setting %s\n", merged);
 
-    // make our own copy, so we can modify it
+    free(context->env_layouts);
+    context->env_layouts = strdup(merged);
+    if (context->env_layouts == NULL) {
+        perror("malloc failed");
+        exit(1);
+    }
+
+    // make our own copy, so we can modify it while splitting
     if (layouts_wrk != NULL) {
         free(layouts_wrk);
         layouts_wrk = NULL;
     }
-    layouts_wrk = strdup(layouts);
-
+    layouts_wrk = merged;
+    merged = NULL;
     kbdd_log("kbdd_handle_set_keymap handling %s\n", layouts_wrk);
 
     // discard old short_names array
@@ -187,15 +286,15 @@ void kbdd_handle_set_keymap(void) {
     kbdd_log("kbdd_handle_set_keymap counted %d layouts\n", layouts_counter);
 
     // reinitialize our short_names array
-    assert (context->layout_short_names == NULL);
-    context->layout_short_names = (char **) malloc (strlen(layouts_wrk) + 1);
+    assert(context->layout_short_names == NULL);
+    context->layout_short_names = (char **) malloc(layouts_counter * sizeof(char *));
     if (context->layout_short_names == NULL) {
-        perror ("malloc failed");
-        exit (1);
+        perror("malloc failed");
+        exit(1);
     }
 
     // loop over it again, changing commas to end-of-strings and pointing to
-    // each short name, while at the same time capitalizing lnames
+    // each short name
     context->layout_short_names[0] = layouts_wrk;
     layouts_counter = 1;
     for (char *p = layouts_wrk; *p; p++) {
@@ -206,19 +305,11 @@ void kbdd_handle_set_keymap(void) {
             context->layout_short_names[layouts_counter] = p + 1;
             layouts_counter++;
         }
-        else {
-            // TODO: track if we are within parentheses (as in, e.g., us(intl)) and
-            // if we are, skip capitalizion of the string in parentheses
-            *p = toupper(*p);
-        }
     }
     kbdd_log("kbdd_handle_set_keymap layout_short_names[%d]=%s\n", layouts_counter - 1,
                 context->layout_short_names[layouts_counter - 1]);
 
     context->num_layouts = layouts_counter;
-
-    // remember newly-set layouts string to avoid having to re-initialize every time
-    context->env_layouts = layouts;
 
     kbdd_log("Found %d layout%s:\n", layouts_counter, (layouts_counter == 1)? "" : "s");
     for (int i = 0; i < layouts_counter; i++) {
